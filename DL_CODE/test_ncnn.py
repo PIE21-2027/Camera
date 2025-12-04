@@ -74,9 +74,6 @@ class YoloV5NCNN:
         """
         img_height, img_width = img.shape[:2]
         
-        # Create NCNN extractor
-        ex = self.net.create_extractor()
-        
         # Preprocess image
         # NCNN requires specific preprocessing steps
         img_resized = cv2.resize(img, (self.input_width, self.input_height))
@@ -90,53 +87,106 @@ class YoloV5NCNN:
         # Apply normalization
         mat_in.substract_mean_normalize(self.mean_vals, self.norm_vals)
         
+        # Create NCNN extractor
+        ex = self.net.create_extractor()
+        
         # Set input
-        ex.input("images", mat_in)
+        ex.input("in0", mat_in)
         
         # Extract output
-        # YOLOv5 typically has one output layer
         out = ncnn.Mat()
-        ret = ex.extract("output", out)  # YOLOv5-NCNN typically uses "output" as the output layer name
+        ret = ex.extract("out0", out)
         
         if ret != 0:
             print(f"Failed to extract output, return code: {ret}")
             return []
         
         # Post-process detections
-        results = []
-        
-        # Process YOLOv5 output
-        # out shape is typically [num_boxes, 5 + num_classes]
-        # where first 5 values are [x, y, w, h, obj_conf]
-        rows = out.h  # number of detections
-        
-        # Extract detections
-        detections = []
-        for i in range(rows):
-            row_data = []
-            for j in range(out.w):
-                row_data.append(out.channel(0)[i*out.w + j])
-            detections.append(row_data)
-        
-        # Apply confidence threshold
         filtered_detections = []
-        for detection in detections:
-            # Get confidence and class scores
-            confidence = detection[4]
-            if confidence >= self.conf_threshold:
-                classes_scores = detection[5:]
+        
+        # Detect output shape type
+        # Type A: [85, N] (Transposed - Features as rows) -> Common in PNNX export
+        # Type B: [N, 85] (Standard - Anchors as rows)
+        
+        # Heuristic: If height is small (e.g. 85), it's transposed. 
+        # If height is large (e.g. 6300), it's standard.
+        
+        if out.h <= 100: 
+            # --- TRANSPOSED CASE [85, N] ---
+            # print(f"Debug: Detected Transposed Output {out.h}x{out.w}")
+            
+            # 1. Get Objectness Scores (Row 4) efficiently
+            obj_scores = np.array(out.row(4))
+            
+            # 2. Filter candidates by threshold immediately (Vectorized operation)
+            candidate_indices = np.where(obj_scores >= self.conf_threshold)[0]
+            
+            if len(candidate_indices) > 0:
+                # Pre-load coordinate rows
+                row_x = np.array(out.row(0))
+                row_y = np.array(out.row(1))
+                row_w = np.array(out.row(2))
+                row_h = np.array(out.row(3))
+                
+                # Extract class scores for candidates only
+                # We build a matrix of shape [Num_Candidates, 80]
+                # This is faster than looping 80 times per candidate
+                num_classes = out.h - 5
+                class_matrix = np.zeros((len(candidate_indices), num_classes))
+                
+                for c in range(num_classes):
+                    # Row index in NCNN mat is c + 5
+                    row_data = np.array(out.row(c + 5))
+                    class_matrix[:, c] = row_data[candidate_indices]
+                
+                # Find max class for each candidate
+                max_class_ids = np.argmax(class_matrix, axis=1)
+                max_class_scores = np.max(class_matrix, axis=1)
+                
+                for k, idx in enumerate(candidate_indices):
+                    box_score = obj_scores[idx]
+                    class_score = max_class_scores[k]
+                    class_id = max_class_ids[k]
+                    
+                    confidence = float(box_score * class_score)
+                    
+                    if confidence >= self.conf_threshold:
+                        cx, cy = row_x[idx], row_y[idx]
+                        w, h = row_w[idx], row_h[idx]
+                        
+                        # Normalize coordinates
+                        x = (cx - w/2) / self.input_width * img_width
+                        y = (cy - h/2) / self.input_height * img_height
+                        w = w / self.input_width * img_width
+                        h = h / self.input_height * img_height
+                        
+                        filtered_detections.append({
+                            'box': [x, y, w, h],
+                            'confidence': confidence,
+                            'class_id': int(class_id)
+                        })
+
+        else:
+            # --- STANDARD CASE [N, 85] ---
+            # print(f"Debug: Detected Standard Output {out.h}x{out.w}")
+            rows = out.h
+            for i in range(rows):
+                row_values = np.array(out.row(i))
+                
+                box_score = row_values[4]
+                if box_score < self.conf_threshold:
+                    continue
+                    
+                classes_scores = row_values[5:]
                 class_id = np.argmax(classes_scores)
                 class_score = classes_scores[class_id]
                 
-                # Combine objectness score with class confidence
-                confidence = float(confidence * class_score)
+                confidence = float(box_score * class_score)
                 
                 if confidence >= self.conf_threshold:
-                    # Convert bbox to [x, y, w, h] format and scale to original image size
-                    cx, cy = detection[0], detection[1]
-                    w, h = detection[2], detection[3]
+                    cx, cy = row_values[0], row_values[1]
+                    w, h = row_values[2], row_values[3]
                     
-                    # Calculate top-left corner
                     x = (cx - w/2) / self.input_width * img_width
                     y = (cy - h/2) / self.input_height * img_height
                     w = w / self.input_width * img_width
@@ -148,36 +198,7 @@ class YoloV5NCNN:
                         'class_id': int(class_id)
                     })
         
-        # Apply NMS
-        boxes = np.array([d['box'] for d in filtered_detections])
-        confidences = np.array([d['confidence'] for d in filtered_detections])
-        class_ids = np.array([d['class_id'] for d in filtered_detections])
-        
-        # Convert boxes to the format expected by NMS
-        x1 = boxes[:, 0]
-        y1 = boxes[:, 1]
-        x2 = boxes[:, 0] + boxes[:, 2]
-        y2 = boxes[:, 1] + boxes[:, 3]
-        boxes_for_nms = np.stack([x1, y1, x2, y2], axis=1)
-        
-        # Apply NMS
-        indices = cv2.dnn.NMSBoxes(boxes_for_nms.tolist(), confidences.tolist(), 
-                                  self.conf_threshold, self.nms_threshold)
-        
-        # Prepare final results
-        for i in indices:
-            if isinstance(i, list):  # For OpenCV 3.x compatibility
-                i = i[0]
-            
-            detection = filtered_detections[i]
-            results.append({
-                'class_id': detection['class_id'],
-                'label': self.class_names[detection['class_id']],
-                'confidence': float(detection['confidence']),
-                'box': [float(v) for v in detection['box']]  # x, y, w, h
-            })
-            
-        return results
+        return filtered_detections
     
     def draw_detections(self, img: np.ndarray, detections: List[dict]) -> np.ndarray:
         """
@@ -229,18 +250,18 @@ class YoloV5NCNN:
 if __name__ == "__main__":
     # Initialize YOLOv5 NCNN detector
     detector = YoloV5NCNN(
-        param_path="yolov5nu_ncnn_model/model.ncnn.param",
-        bin_path="yolov5nu_ncnn_model/model.ncnn.bin"
+        param_path="nn/yolov5nu_ncnn_model/model.ncnn.param",
+        bin_path="nn/yolov5nu_ncnn_model/model.ncnn.bin"
     )
     
     # Run detection on image
-    image_path = "photos/2/15.jpg"
+    image_path = "photos/13.jpg"
 
     
     # Method 2: Using image array
     img = cv2.imread(image_path)
     img = cv2.flip(img, 0)
-    img= cv2.resize(img, (640, 360))
+    img = cv2.resize(img, (640, 360))
     detections = detector.detect_image(img)
     
     # Draw detections
