@@ -31,6 +31,9 @@ red_brighter_lower, red_brighter_upper = np.array([0, 100, 100]), np.array([10, 
 red_darker_lower, red_darker_upper = np.array([160, 100, 100]), np.array([180, 255, 255])
 green_lower, green_upper = np.array([30, 50, 50]), np.array([80, 255, 255])
 
+# offcenter : parameter between 0 and 1 that determines how much should a color detected alone be offcenter, adjust this with tests 
+offcenter= 0.2
+
 def create_color_masks(frame_hsv):
     """
     Create masks for red and green colors
@@ -88,7 +91,7 @@ def calculate_color_ratios(mask_r, mask_g, width, height):
         print(f"Error calculating color ratios: {e}")
         return 0, 0
       
-def determine_detection_status(avg_r, avg_g, ratio_r, ratio_g, min_ratio=12):
+def determine_detection_status(width, offcenter, avg_r, avg_g, ratio_r, ratio_g, min_ratio=12):
     red_detected = avg_r != -1 and ratio_r >= min_ratio
     green_detected = avg_g != -1 and ratio_g >= min_ratio
     
@@ -99,8 +102,12 @@ def determine_detection_status(avg_r, avg_g, ratio_r, ratio_g, min_ratio=12):
             return DetectionStatus.GREEN_LEFT_RED_RIGHT
         else:
             return DetectionStatus.NONE
+    elif (red_detected and avg_r < width*(1/2-offcenter)) or (green_detected and avg_g > width*(1/2+offcenter)):
+        return DetectionStatus.RED_LEFT_GREEN_RIGHT
     elif red_detected:
         return DetectionStatus.ONLY_RED
+    elif (red_detected and avg_r > width*(1/2+offcenter)) or (green_detected and avg_g < width*(1/2-offcenter)):
+        return DetectionStatus.GREEN_LEFT_RED_RIGHT
     elif green_detected:
         return DetectionStatus.ONLY_GREEN
     else:
@@ -195,7 +202,7 @@ def extract_info(frame, width, height):
         ratio_r, ratio_g = calculate_color_ratios(mask_r, mask_g, width, height)
         
         # Determine detection status
-        detection_status = determine_detection_status(avg_r, avg_g, ratio_r, ratio_g)
+        detection_status = determine_detection_status(width, offcenter, avg_r, avg_g, ratio_r, ratio_g)
         
         # Compile processing results for visualization
         processing_results = {
