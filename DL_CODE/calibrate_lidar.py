@@ -5,6 +5,10 @@ import time
 import sys
 from picamera2 import Picamera2
 
+# Set to True when running on headless Raspberry Pi (no display)
+# When True, saves frames to disk instead of showing them
+HEADLESS_MODE = False  # Change to True for headless operation
+
 # Import your existing LiDAR reader
 # Make sure this file is in the python path or same directory
 try:
@@ -106,17 +110,29 @@ def main():
                 cv2.putText(frame, "No object detected in range", (10, height - 30),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
-            cv2.imshow("Calibration Tool", frame)
-            
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                break
+            # Display or save frame based on mode
+            if not HEADLESS_MODE:
+                cv2.imshow("Calibration Tool", frame)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+            else:
+                # In headless mode, save periodic snapshots
+                # Press Ctrl+C to exit
+                if int(time.time()) % 5 == 0:  # Save every 5 seconds
+                    timestamp = int(time.time())
+                    filename = f"calibration_snapshot_{timestamp}.jpg"
+                    cv2.imwrite(filename, frame)
+                    print(f"\nSnapshot saved: {filename}")
+                time.sleep(0.1)
                 
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:
         lidar.stop()
         picam2.stop()
-        cv2.destroyAllWindows()
+        if not HEADLESS_MODE:
+            cv2.destroyAllWindows()
+        print("\nCalibration tool stopped.")
 
 if __name__ == "__main__":
     main()

@@ -5,6 +5,11 @@ import numpy as np
 import sys
 from picamera2 import Picamera2
 
+# Set to True when running on headless Raspberry Pi (no display)
+# When True, saves frames to disk instead of showing them
+HEADLESS_MODE = False  # Change to True for headless operation
+SAVE_INTERVAL = 5  # Save frame every N seconds in headless mode
+
 # Importation de tes modules
 try:
     from algorithm.lidar_reader import RPLidarReader
@@ -25,8 +30,8 @@ def main():
     CAMERA_HEIGHT = 480
     # IMPORTANT : Mets ici la valeur trouvée avec ton script de calibration !
     # Si ton script de calibration disait "0°" quand l'objet est au centre, mets -90 ici (car le tracker suppose 90° = avant).
-    LIDAR_OFFSET_DEG = -90.0 
-    CAMERA_FOV = 62.2  # Pi Camera v2 standard. Mets ~120 si grand angle.
+    LIDAR_OFFSET_DEG = 0 #TODO
+    CAMERA_FOV = 62.2  # Pi Camera v2 standard. 120 quand nous aurons la wideangle.
 
     # --- 2. INITIALISATION LIDAR ---
     print("[1/3] Démarrage du LiDAR sur /dev/ttyUSB0...")
@@ -62,8 +67,14 @@ def main():
         lidar_offset=LIDAR_OFFSET_DEG
     )
 
-    print("\n>>> SYSTÈME OPÉRATIONNEL. Appuie sur 'q' pour quitter.\n")
+    if HEADLESS_MODE:
+        print("\n>>> SYSTÈME OPÉRATIONNEL (MODE HEADLESS)")
+        print("    Appuie sur Ctrl+C pour quitter.")
+        print(f"    Les frames seront sauvegardées toutes les {SAVE_INTERVAL} secondes.\n")
+    else:
+        print("\n>>> SYSTÈME OPÉRATIONNEL. Appuie sur 'q' pour quitter.\n")
 
+    last_save_time = 0
     try:
         while True:
             loop_start = time.time()
@@ -104,7 +115,18 @@ def main():
             cv2.putText(display_frame, f"FPS: {fps:.1f}", (10, CAMERA_HEIGHT - 10),
                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
-            cv2.imshow("Live Fusion Test", display_frame)
+            # E2. DISPLAY OR SAVE
+            if not HEADLESS_MODE:
+                cv2.imshow("Live Fusion Test", display_frame)
+            else:
+                # In headless mode, save periodic snapshots
+                current_time = time.time()
+                if current_time - last_save_time >= SAVE_INTERVAL:
+                    timestamp = int(current_time)
+                    filename = f"fusion_snapshot_{timestamp}.jpg"
+                    cv2.imwrite(filename, display_frame)
+                    print(f"\n[SNAPSHOT] Saved: {filename}")
+                    last_save_time = current_time
 
             # F. SORTIE CONSOLE
             closest = tracker.get_closest_car()
@@ -113,8 +135,13 @@ def main():
             else:
                 print(f"\r[RECHERCHE] En attente de cible...                                ", end="")
 
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                break
+            # Handle quit key (only in non-headless mode)
+            if not HEADLESS_MODE:
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+            else:
+                # Small delay in headless mode
+                time.sleep(0.01)
 
     except KeyboardInterrupt:
         print("\nArrêt par l'utilisateur.")
@@ -123,10 +150,12 @@ def main():
         import traceback
         traceback.print_exc()
     finally:
-        print("Arrêt des capteurs...")
+        print("\nArrêt des capteurs...")
         lidar.stop()
         picam2.stop()
-        cv2.destroyAllWindows()
+        if not HEADLESS_MODE:
+            cv2.destroyAllWindows()
+        print("Système arrêté.")
 
 if __name__ == "__main__":
     main()
